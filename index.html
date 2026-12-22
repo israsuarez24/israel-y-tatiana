@@ -427,6 +427,7 @@
     .btn-ghost:hover { border-color: var(--line); }
 
     .btn:active, .btn-outline:active { transform: scale(.98); }
+    .btn:disabled { opacity: .65; cursor: wait; transform: none; }
 
     /* =========================================================
        6. CUENTA ATRÁS
@@ -1087,12 +1088,11 @@
         <p class="rsvp-intro reveal">Por favor, responde antes del 31 de marzo de 2027.</p>
 
         <div class="card rsvp-card reveal">
-          <div class="test-note" role="note">
-            <strong>Versión de prueba.</strong> Estamos probando este formulario y todavía no está conectado a ningún sistema: lo que escribas aquí no se envía ni se guarda.
-          </div>
-
           <!-- Formulario por pasos -->
           <div id="form-wrap">
+            <div class="test-note" role="note">
+              <strong>Tu respuesta nos ayuda a organizarlo todo.</strong> Se enviará cuando completes el formulario y pulses el botón del último paso.
+            </div>
             <form id="rsvp-form" novalidate aria-label="Formulario de confirmación de asistencia">
 
               <div class="progress" id="progress">
@@ -1235,6 +1235,8 @@
                 </section>
               </div>
 
+              <p class="error" id="err-send" role="alert" style="margin-top:1.2rem;text-align:center"></p>
+
               <div class="actions">
                 <button type="button" class="btn btn-ghost" id="btn-back" hidden>← Atrás</button>
                 <button type="submit" class="btn" id="btn-next">Siguiente</button>
@@ -1248,10 +1250,10 @@
             <p id="result-text"></p>
 
             <div class="test-banner" role="status">
-              <strong>Estamos probando el formulario.</strong> Todavía no está conectado a ninguna base de datos ni a ningún otro sistema, así que tu respuesta <strong>no se ha enviado ni se ha guardado</strong> en ningún sitio.
+              <span id="result-status"></span>
             </div>
 
-            <p class="summary-title">Lo que habrías enviado (solo visible en tu navegador)</p>
+            <p class="summary-title">Resumen de tu respuesta</p>
             <dl class="summary" id="summary"></dl>
 
             <div class="result-actions">
@@ -1353,6 +1355,14 @@
       const agesField = $('#ages-field');
       const agesEl = $('#ages');
 
+      // Aplicación web de Google Apps Script que guarda las respuestas en Google Sheets
+      const RSVP_URL = 'https://script.google.com/macros/s/AKfycbwyb-VbvgmHbbOjsgH02mvj5gAJgYtjYBGvQeeyJLEqlZk0QvH9x6ZmythAxK05sIKHgg/exec';
+      const SEND_TIMEOUT_MS = 30000;
+      let isSending = false;
+      const sentResponses = new Map(); // nombre → último JSON enviado (evita filas repetidas)
+      const IDS_KEY = 'rsvp-israel-tatiana-ids';
+      const submissionIds = new Map(); // huella del nombre → { huella de la respuesta, id }
+
       const MAX_STEPS = 4;
       const MAX_CHILDREN = 12;
       let currentStep = 1;
@@ -1387,7 +1397,7 @@
 
       /* ---- Edades de los niños (campos dinámicos) ---- */
       function renderAges() {
-        const n = parseInt(countInput.value, 10);
+        const n = Number(countInput.value);
         const count = Number.isInteger(n) && n >= 1 && n <= MAX_CHILDREN ? n : 0;
 
         while (agesEl.children.length < count) {
@@ -1462,17 +1472,17 @@
           }
 
           check('children', !!val('children'), 'Selecciona una opción.', radios('children'));
-          const n2 = parseInt(countInput.value, 10);
+          const n2 = Number(countInput.value);
           const ageInputs = $$('#ages input');
           if (val('children') === 'si') {
             const validCount = Number.isInteger(n2) && n2 >= 1 && n2 <= MAX_CHILDREN;
             check('childrenCount', validCount, 'Indica cuántos niños vendrán (entre 1 y ' + MAX_CHILDREN + ').', [countInput]);
             if (validCount) {
               const badAges = ageInputs.filter(i => {
-                const a = parseInt(i.value, 10);
-                return !(Number.isInteger(a) && a >= 0 && a <= 17);
+                const a = Number(i.value);
+                return !(i.value.trim() !== '' && Number.isInteger(a) && a >= 0 && a <= 17);
               });
-              check('ages', badAges.length === 0, 'Indica la edad de cada niño (de 0 a 17 años).', badAges.length ? badAges : ageInputs);
+              check('ages', ageInputs.length === n2 && badAges.length === 0, 'Indica la edad de cada niño (de 0 a 17 años).', badAges.length ? badAges : ageInputs);
             } else {
               setError('ages', '', ageInputs);
             }
@@ -1519,12 +1529,14 @@
 
         btnBack.hidden = currentStep === 1;
 
-        if (currentStep < total) btnNext.textContent = 'Siguiente';
+        if (isSending) btnNext.textContent = 'Enviando…';
+        else if (currentStep < total) btnNext.textContent = 'Siguiente';
         else btnNext.textContent = attendingNo ? 'Enviar respuesta' : 'Confirmar asistencia';
       }
 
       function goTo(step, direction = 1, moveFocus = true) {
         currentStep = step;
+        setError('send', '');
         stepsEl.style.setProperty('--dx', direction >= 0 ? '16px' : '-16px');
         stepEls.forEach(el => { el.hidden = Number(el.dataset.step) !== step; });
         updateUI();
@@ -1548,6 +1560,7 @@
         }
         if (t === countInput) renderAges();
         clearErrorFor(t);
+        setError('send', '');
         syncConditionals();
         updateUI();
       }
@@ -1568,6 +1581,7 @@
 
       form.addEventListener('submit', event => {
         event.preventDefault();
+        if (isSending) return;
         if (!validateStep(currentStep)) return;
 
         const total = totalSteps();
@@ -1584,10 +1598,10 @@
             return;
           }
         }
-        showResult();
+        sendResponse();
       });
 
-      /* ---- Resultado (SIMULADO: no se envía nada) ---- */
+      /* ---- Datos de la respuesta ---- */
       function collectData() {
         const attending = val('attending') === 'si';
         const data = {
@@ -1598,8 +1612,8 @@
 
         data.acompanante = val('companion') === 'si' ? text('companionName') : 'No viene acompañado';
         if (val('children') === 'si') {
-          const ages = $$('#ages input').map(i => i.value.trim());
-          data.ninos = countInput.value + ' (edades: ' + ages.join(', ') + ')';
+          const ages = $$('#ages input').map(i => Number(i.value));
+          data.ninos = Number(countInput.value) + ' (edades: ' + ages.join(', ') + ')';
         } else {
           data.ninos = 'Sin niños';
         }
@@ -1621,8 +1635,92 @@
         observaciones: 'Observaciones'
       };
 
-      function showResult() {
+      /* ---- Identificador de envío ---- */
+      // Huella corta: permite reconocer una respuesta sin guardar datos personales en el navegador
+      function fingerprint(str) {
+        let a = 0x811c9dc5, b = 0x01000193;
+        for (let i = 0; i < str.length; i++) {
+          const c = str.charCodeAt(i);
+          a = Math.imul(a ^ c, 0x01000193);
+          b = Math.imul(b ^ c, 0x85ebca6b);
+        }
+        return (a >>> 0).toString(36) + '-' + (b >>> 0).toString(36);
+      }
+
+      function newId() {
+        if (window.crypto && crypto.randomUUID) return crypto.randomUUID();
+        const random = () => Math.random().toString(36).slice(2, 10);
+        return Date.now().toString(36) + '-' + random() + '-' + random();
+      }
+
+      // Mismo nombre y misma respuesta que el último intento → mismo id; si algo cambia → id nuevo
+      function getSubmissionId(guestKey, body) {
+        const who = fingerprint(guestKey);
+        const what = fingerprint(body);
+        let stored = {};
+        try { stored = JSON.parse(localStorage.getItem(IDS_KEY)) || {}; } catch (e) { /* sin almacenamiento */ }
+
+        let entry = submissionIds.get(who) || stored[who];
+        if (!entry || entry.what !== what) entry = { what, id: newId() };
+
+        submissionIds.set(who, entry);
+        stored[who] = entry;
+        try { localStorage.setItem(IDS_KEY, JSON.stringify(stored)); } catch (e) { /* se conserva en memoria */ }
+        return entry.id;
+      }
+
+      /* ---- Envío a Google Sheets ---- */
+      function setSending(state) {
+        isSending = state;
+        btnNext.disabled = state;
+        btnBack.disabled = state;
+        stepsEl.inert = state; // no se puede editar mientras se envía
+        progress.inert = state;
+        form.setAttribute('aria-busy', String(state));
+        updateUI();
+      }
+
+      async function sendResponse() {
         const data = collectData();
+        const body = JSON.stringify(data);
+        const guestKey = data.nombre.toLowerCase().replace(/\s+/g, ' ');
+
+        // Misma respuesta ya enviada: se muestra el resumen sin volver a enviarla
+        if (sentResponses.get(guestKey) === body) {
+          showResult(data, true);
+          return;
+        }
+
+        const submissionId = getSubmissionId(guestKey, body);
+        sentResponses.delete(guestKey); // hasta completar este envío no se da nada por enviado
+
+        setError('send', '');
+        setSending(true);
+        const controller = new AbortController();
+        const timeout = setTimeout(() => controller.abort(), SEND_TIMEOUT_MS);
+
+        try {
+          // Con no-cors la respuesta es opaca: solo sabemos que la petición se ha completado
+          await fetch(RSVP_URL, {
+            method: 'POST',
+            mode: 'no-cors',
+            headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+            body: JSON.stringify({ ...data, submissionId }),
+            signal: controller.signal
+          });
+          sentResponses.set(guestKey, body);
+          setSending(false);
+          showResult(data, false);
+        } catch (error) {
+          setSending(false);
+          setError('send', 'No hemos podido enviar tu respuesta. Comprueba tu conexión a internet y vuelve a pulsar el botón; tus respuestas siguen aquí.');
+          btnNext.focus();
+        } finally {
+          clearTimeout(timeout);
+        }
+      }
+
+      function showResult(data, alreadySent) {
         const firstName = data.nombre.split(/\s+/)[0];
         const attending = data.asistencia === 'Sí';
 
@@ -1643,7 +1741,10 @@
           summary.appendChild(row);
         });
 
-        // IMPORTANTE: aquí NO se envía ningún dato. Es solo la versión de prueba.
+        $('#result-status').textContent = alreadySent
+          ? 'Esta respuesta ya se había enviado, así que no la hemos vuelto a enviar.'
+          : 'Tu respuesta se ha enviado, aunque desde esta página no podemos comprobar que se haya guardado. Si necesitas cambiar algo, pulsa «Revisar mis respuestas» y vuelve a enviarla.';
+
         formWrap.hidden = true;
         resultEl.hidden = false;
         $('#result-title').focus({ preventScroll: true });
